@@ -180,37 +180,57 @@ def _sl_tps(t: str):
 
 
 def _anabel_format(t):
-    # Scope these rules to the provider's opinion template, not ordinary signals.
-    return bool(re.search(r"\bMY\s+OPINION\b", t) and
-                re.search(r"@ANABELSIGNALSCONTACT\b|\bPIVOT\s+LEVEL\b|\bRECOMMENDED\s+SL\b", t))
+    """Recognise the layout even when the headline or the contact footer changes."""
+    return bool(re.search(r"@ANABELSIGNALS(?:CONTACT|VIP_BOT)?\b", t)
+                or (re.search(r"\bBIAS\s*[-:]", t) and
+                    re.search(r"\(\s*(?:SIGNAL|FORECAST)\s*\)", t) and
+                    re.search(r"\b(?:TIME\s*FRAME|PIVOT LEVEL|PIVOT POINT|KEY LEVEL|PSYCHOLOGICAL LEVEL)\b", t))
+                or (re.search(r"\bMY\s+OPINION\b", t) and
+                    re.search(r"\b(?:PIVOT\s+LEVEL|RECOMMENDED\s+SL)\b", t)))
+
+
+def parse_anabel(text):
+    """Strict channel entry point. Never interpret commentary as a trade command."""
+    return _anabel_signal(normalise(text)) if text and not is_ru_info(text) else None
 
 
 def _anabel_signal(t):
-    """Caption prices only. The pivot is a reference for normal market entry rules."""
     if is_outcome(t) or STATUS_RE.search(t) or re.search(
-            r"\b(?:CANCEL(?:LED|ED)?|CLOSE|RESULTS?|RECAP|UPDATE|INVALIDATED|IGNORE|DONE|NOT|NEVER|AVOID)\b", t):
+            r"\b(?:FORECAST|CANCEL(?:LED|ED)?|CLOSE|RESULTS?|RECAP|UPDATE|INVALIDATED|IGNORE|DONE|NOT|NEVER|AVOID|VIP|JOIN|WON|WINNER|ACHIEVE|SUCCESS|PROFIT)\b", t):
         return None
-    if not re.search(r"\bTIME\s*FRAME\s*:\s*\d+\s*[MHDW]\s*\(SIGNAL\)", t):
+    frames = re.findall(r"\bTIME\s*FRAME\s*:\s*\d+\s*[MHDW]\s*\((\w+)\)", t)
+    if frames != ["SIGNAL"]:
         return None
-    sides = SIDE_RE.findall(t)
-    if len(sides) != 1 or sides[0] not in (("BUY", ""), ("SELL", "")):
+    lines = [line.strip() for line in t.splitlines() if line.strip(" -\t\r")]
+    if not lines:
         return None
-    side = sides[0][0]
-    symbol = find_symbol(re.split(r"\bMY\s+OPINION\b", t, maxsplit=1)[0])
+    header = re.fullmatch(r"#?([A-Z0-9/]+)\s+.*?\b(BUY|SELL)\b[ !.]*", lines[0])
+    if not header or len(re.findall(r"\b(?:BUY|SELL)\b", t)) != 1:
+        return None
+    raw, side = header.groups()
+    symbol = find_symbol("#" + raw)
     if not symbol or any(a+b != symbol for a, b in PAIR_RE.findall(t)):
         return None
-    if any(b != ("BULLISH" if side == "BUY" else "BEARISH")
-           for b in re.findall(r"\bBIAS\s*[-:]?\s*(BULLISH|BEARISH)\b", t)):
+    tags = re.findall(r"#([A-Z0-9/]+)", t)
+    if not tags or any(find_symbol("#" + tag) != symbol for tag in tags):
         return None
-    pivots = re.findall(r"\b(?:ON|AT)\s+" + NUM + r"\s+PIVOT\s+LEVEL\b", t)
-    targets = re.findall(r"(?m)^[ \t]*TP[ \t]*[-:=][ \t]*" + NUM + r"[. \t\r]*$", t)
-    stops = re.findall(r"(?m)^[ \t]*RECOMMENDED[ \t]+SL[ \t]*[-:=][ \t]*" + NUM + r"[. \t\r]*$", t)
-    if len(pivots) != 1 or len(targets) != 1 or len(stops) != 1:
+    if re.findall(r"\bBIAS\s*[-:]?\s*(BULLISH|BEARISH)\b", t) != [
+            "BULLISH" if side == "BUY" else "BEARISH"]:
         return None
-    if len(re.findall(r"\b(?:SL|TP\d*)\b", t)) != 2:
+    refs = re.findall(r"\b(?:ON|AT)\s+" + NUM + r"\s+PIVOT\s+LEVEL\b", t)
+    refs += re.findall(r"\b(?:PIVOT\s+POINT|PSYCHOLOGICAL\s+LEVEL|KEY\s+LEVEL)"
+                       r"[ \t]*[-:=]?[ \t]*" + NUM + r"[. \t\r]*$", t, re.M)
+    def prices(label):
+        return re.findall(r"^[ \t]*" + label + r"[ \t]*[-:=][ \t]*" + NUM + r"[. \t\r]*$", t, re.M)
+    targets = prices(r"(?:TP|GOAL)")
+    stops = prices(r"(?:RECOMMENDED|SAFE|MY)[ \t]+SL")
+    if not (len(refs) == len(targets) == len(stops) == 1):
         return None
-    entry, tp, sl = map(_f, (pivots[0], targets[0], stops[0]))
-    if not (0 < sl < entry < tp < float("inf") if side == "BUY" else 0 < tp < entry < sl < float("inf")):
+    if len(re.findall(r"\b(?:SL|TP\d*|GOAL)\b", "\n".join(lines[1:]))) != 2:
+        return None
+    entry, tp, sl = map(_f, (refs[0], targets[0], stops[0]))
+    low, high = (sl, tp) if side == "BUY" else (tp, sl)
+    if not 0 < low < entry < high < float("inf"):
         return None
     return Signal(side, symbol, entry=entry, sl=sl, tps=[tp])
 

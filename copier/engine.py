@@ -1,7 +1,7 @@
 """Telegram listener: ties the parser, the ticket store and the MT5 executor together."""
 import asyncio, datetime, os, threading, time
 from . import config as C, licence as L
-from .parser import (parse, parse_command, parse_update, parse_signal, parse_bare_call, is_status, is_ru_info,
+from .parser import (parse_anabel, parse, parse_command, parse_update, parse_signal, parse_bare_call, is_status, is_ru_info,
                      normalise, SIDE_RE, Signal, Command)
 from .store import Store
 from .priority import TerminalGate, BackgroundReads, PaperWorker
@@ -700,13 +700,23 @@ class Engine:
             retry = self.ex.apply(cmd, rec["tickets"], st, self._be_warned) or []
         if retry: self.store.update(chat_id, msg_id, be_retry=retry)   # the 5 second loop tries again
 
+    def _is_anabel(self, ev):
+        username = getattr(getattr(ev, "chat", None), "username", None)
+        if not username:
+            username = getattr(getattr(self, "store", None), "data", {}).get("usernames", {}).get(str(ev.chat_id))
+        if username:
+            return username.lstrip("@").lower() == "anabelsignals"
+        return "anabelsignals" in self._name(ev.chat_id).lower().replace(" ", "")
+
     async def _on_new(self, ev):
         try:
             text, chat, st = ev.raw_text or "", ev.chat_id, self._st(ev.chat_id)
             if not st.get("enabled", True) and not _tracked(self, chat): return
             reply_id = ev.message.reply_to_msg_id
             text = _strip_quote(ev.message, text)
-            parsed = parse(text)
+            strict = self._is_anabel(ev)
+            parsed = parse_anabel(text) if strict else parse(text)
+            if strict and parsed is None: return
             posted = message_time(ev.message)
             bare = parse_bare_call(text) if parsed is None and not _cross_chat(ev.message) else None
             if parsed is not None or bare or parse_update(text):
@@ -750,7 +760,9 @@ class Engine:
             if not st.get("follow_edits", True) or (not st.get("enabled", True) and not _tracked(self, chat)): return
             text = _strip_quote(ev.message, ev.raw_text or "")
             rec = self._rec(chat, ev.id)
-            parsed = parse(text)
+            strict = self._is_anabel(ev)
+            parsed = parse_anabel(text) if strict else parse(text)
+            if strict and parsed is None: return
             if (parsed is not None or parse_update(text)) and self._too_old(chat, ev.message, st, "edited message", edited=True):
                 return
             if rec is None and getattr(ev.message, "reply_to_msg_id", None) and isinstance(parsed, Signal) \
