@@ -45,8 +45,9 @@ def sl_map(store_data):
     """{ticket: signal stop loss} from remembered signals."""
     out = {}
     for rec in (store_data.get("signals") or {}).values():
-        if rec.get("sl"):
-            for t in rec.get("tickets") or []: out[int(t)] = float(rec["sl"])
+        original = rec.get("sl0", rec.get("sl"))
+        if original:
+            for t in rec.get("tickets") or []: out[int(t)] = float(original)
     return out
 
 
@@ -68,7 +69,10 @@ def channel_stats(deals, tickets, sls, names, usernames, balance, symbol_info):
             p["chat"] = tickets.get(pid) or tickets.get(int(_g(d, "order"))) or tickets.get(int(_g(d, "ticket")))
         e = int(_g(d, "entry"))
         if e == 0:
-            p["entry"] = float(_g(d, "price")); p["side"] = 1 if int(_g(d, "type")) == 0 else -1
+            volume = float(_g(d, "volume") or 0)
+            p["in_vol"] = p.get("in_vol", 0) + volume
+            p["in_px"] = p.get("in_px", 0) + volume * float(_g(d, "price"))
+            p["entry"] = p["in_px"] / p["in_vol"] if p["in_vol"] else None; p["side"] = 1 if int(_g(d, "type")) == 0 else -1
             p["symbol"] = _g(d, "symbol", None); p["first"] = int(_g(d, "time"))
             p["tickets"] = {pid, int(_g(d, "order"))}
         elif e in R.OUT_ENTRIES:
@@ -78,6 +82,7 @@ def channel_stats(deals, tickets, sls, names, usernames, balance, symbol_info):
     rows = {}
     for pid, p in pos.items():
         if not p["closed"] or p["chat"] is None: continue
+        if not R.fully_closed(p.get("in_vol", 0), p["out_vol"]): continue
         c = rows.setdefault(str(p["chat"]), {"id": str(p["chat"]), "trades": 0, "wins": 0, "losses": 0, "net_r": 0.0,
                                             "r_trades": 0, "net_pips": 0.0, "money": 0.0, "first": None, "last": 0, "moves": {}})
         m = round(p["money"], 2)
@@ -113,7 +118,8 @@ def sl_by_signal(store_data):
     out = {}
     for key, rec in (store_data.get("signals") or {}).items():
         try:
-            if rec.get("sl"): out[str(key)] = float(rec["sl"])
+            original = rec.get("sl0", rec.get("sl"))
+            if original: out[str(key)] = float(original)
         except (TypeError, ValueError):
             pass
     return out
@@ -149,7 +155,7 @@ def copied_signals(deals, ticket_signals, offset=0, since=0, sl_by_key=None):
         if p["key"]: sigs.setdefault(p["key"], []).append(p)
     out = []
     for key, ps in sigs.items():
-        if any(not p["closed"] or p["out_vol"] <= 0 or p["in_vol"] <= 0 for p in ps): continue     # still running
+        if any(not p["closed"] or not R.fully_closed(p["in_vol"], p["out_vol"]) for p in ps): continue     # still running
         if len({p["side"] for p in ps}) != 1 or len({p["symbol"] for p in ps}) != 1: continue
         iv, ov = sum(p["in_vol"] for p in ps), sum(p["out_vol"] for p in ps)
         entry, exit_ = sum(p["in_px"] for p in ps) / iv, sum(p["out_px"] for p in ps) / ov
@@ -178,7 +184,7 @@ def collect_all(cfg, mt5, store_data, log=None, offset=0):
     balance = float(getattr(ai, "balance", 0) or 0)       # used only to work out the percent, never sent
     rows = channel_stats(deals, tickets, sl_map(store_data), R.known_names(cfg, store_data),
                          dict(store_data.get("usernames") or {}), balance, mt5.symbol_info)
-    sigs = copied_signals(deals, signal_map(store_data), offset, since=time.time() - 30 * 86400, sl_by_key=sl_by_signal(store_data))[:500]
+    sigs = copied_signals(deals, signal_map(store_data), offset, since=time.time() - 30 * 86400, sl_by_key=sl_by_signal(store_data))
     return rows, sigs
 
 
@@ -266,6 +272,17 @@ def assert_signals_carry_pips(signals):
 def first_due(now, interval=INTERVAL, delay=FIRST_DELAY):
     """Value for the 'last shared' clock so the first upload happens `delay` seconds after start."""
     return now - interval + delay
+
+
+def send_batches(cfg, channels, signals, log=None):
+    """Send copied records first. Successful pages remain acknowledged on retry."""
+    pending = new_or_changed(signals, read_share_state())
+    if not pending:
+        return send(cfg, channels, log=log) if channels else enabled(cfg)
+    for start in range(0, len(pending), 500):
+        if not send(cfg, channels, log=log, signals=pending[start:start + 500]):
+            return False
+    return True
 
 
 def send(cfg, channels, opener=urllib.request.urlopen, timeout=SEND_TIMEOUT, log=None, signals=None):

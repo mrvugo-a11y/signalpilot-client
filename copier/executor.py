@@ -172,7 +172,8 @@ class Executor:
         spread = (tick.ask - tick.bid) / pt
         if st.get("max_spread_points") and spread > float(st["max_spread_points"]):
             self.log(f"Skipped {symbol}: the spread is {spread:.0f} points, your limit is {st['max_spread_points']}."); return []
-        if self._my_count(st) >= int(st.get("max_open_trades", 999)):
+        remaining = int(st.get("max_open_trades", 999)) - self._my_count(st)
+        if remaining <= 0:
             self.log("Skipped: the most trades open at once limit is reached."); return []
         market = tick.ask if side == "BUY" else tick.bid
 
@@ -254,6 +255,11 @@ class Executor:
             chosen = chosen[:1]
         lots = self._lot(symbol, info, side, ref, sl, len(chosen), st)
 
+        # Preserve each leg's original size. Never transfer omitted risk to TP1.
+        if len(chosen) > remaining:
+            self.log(f"{label}: only {remaining} trade slots left. Using the first {remaining} selected targets.")
+            chosen = chosen[:remaining]
+        self.initial_sl = round(self._norm(sl, info), digits) if sl else None
         type_map = {("BUY", "MARKET"): mt5.ORDER_TYPE_BUY, ("SELL", "MARKET"): mt5.ORDER_TYPE_SELL,
                     ("BUY", "LIMIT"): mt5.ORDER_TYPE_BUY_LIMIT, ("SELL", "LIMIT"): mt5.ORDER_TYPE_SELL_LIMIT,
                     ("BUY", "STOP"): mt5.ORDER_TYPE_BUY_STOP, ("SELL", "STOP"): mt5.ORDER_TYPE_SELL_STOP}

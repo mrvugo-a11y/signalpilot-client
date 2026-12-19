@@ -84,4 +84,6 @@ class Store:
         with self.lock:
             r = self.data["signals"].get(self._key(chat_id, msg_id))
             if r is not None:
+                if "sl" in kw:
+                    r.setdefault("sl0", r.get("sl"))
                 r.update(kw); self._save()

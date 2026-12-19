@@ -86,9 +86,13 @@ def _g(d, k, default=0):
     return d.get(k, default) if isinstance(d, dict) else getattr(d, k, default)
 
 
+def fully_closed(opened, exited):
+    return opened > 0 and abs(opened - exited) < 1e-9
+
+
 def aggregate(deals, tickets, names=None, since=0, magic=None, include_untagged=False):
     """deals: MT5 history deals (objects or dicts). A trade is one position; its result is
-    profit + swap + commission + fee over all its deals. A trade counts once it has a closing deal,
+    profit + swap + commission + fee over all its deals. A trade counts once the full volume has closed,
     in the period of that closing deal. Returns rows sorted by net, best first."""
     names = names or {}
     pos = {}
@@ -98,11 +102,17 @@ def aggregate(deals, tickets, names=None, since=0, magic=None, include_untagged=
         p["money"] += float(_g(d, "profit")) + float(_g(d, "swap")) + float(_g(d, "commission")) + float(_g(d, "fee"))
         if p["chat"] is None:
             p["chat"] = tickets.get(pid) or tickets.get(int(_g(d, "order"))) or tickets.get(int(_g(d, "ticket")))
+        volume = _g(d, "volume", None)
+        if volume is not None:
+            field = "in_vol" if int(_g(d, "entry")) == 0 else "out_vol"
+            p[field] = p.get(field, 0) + float(volume)
         if int(_g(d, "entry")) in OUT_ENTRIES: p["closed"] = max(p["closed"], int(_g(d, "time")))
         if int(_g(d, "entry")) == 0: p["magic"] = _g(d, "magic")
     rows = {}
     for p in pos.values():
         if not p["closed"] or p["closed"] < since: continue
+        if "in_vol" in p or "out_vol" in p:
+            if not fully_closed(p.get("in_vol", 0), p.get("out_vol", 0)): continue
         chat = p["chat"]
         if chat is None:
             if not include_untagged or (magic is not None and p["magic"] != magic): continue

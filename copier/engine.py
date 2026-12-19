@@ -575,6 +575,7 @@ class Engine:
             tickets = self.ex.open_signal(sig, st)
         if tickets:
             self.store.put(chat_id, msg_id, {"symbol": sig.symbol, "side": sig.side, "sl": sig.sl,
+                                             "sl0": getattr(self.ex, "initial_sl", sig.sl) if isinstance(self.ex, Executor) else sig.sl,
                                              "tps": sig.tps, "tickets": tickets,
                                              "tp1": getattr(self.ex, "last_tp1", None),
                                              "channel_name": self._name(chat_id)})
@@ -652,7 +653,7 @@ class Engine:
                         t = titles.get(s["channel"]) or names.get(s["channel"]) or self._name(s["channel"])
                         if t and t != s["channel"] and not t.startswith("@"): s["title"] = t
                         if un.get(s["channel"]): s["username"] = un[s["channel"]]
-                    if SH.send(cfg, rows, log=self.log, signals=signals) and tr and tracked:
+                    if SH.send_batches(cfg, rows, signals, log=self.log) and tr and tracked:
                         tr.mark_uploaded([s["signal_id"] for s in tracked])
                 except Exception as e:
                     self.log(f"Sharing channel results failed: {e}")
