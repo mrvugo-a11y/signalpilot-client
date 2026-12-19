@@ -153,10 +153,23 @@ class Tracker:
         for k, v in (("signals", {}), ("last", {}), ("aliases", {}), ("trade_ids", {})): self.data.setdefault(k, v)
 
     # -- storage --
+    defer_writes = False
+    dirty = False
+
+    def flush_batch(self):
+        with self.lock:
+            self.defer_writes = False
+            if self.dirty:
+                self._save()
+
     def _save(self):
+        if self.defer_writes:
+            self.dirty = True
+            return
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f: json.dump(self.data, f, indent=1)
         os.replace(tmp, self.path)
+        self.dirty = False
 
     def save(self):
         with self.lock: self._save()
@@ -353,7 +366,8 @@ class Tracker:
         and every result of the last 30 days, so a server that missed an upload still gets them."""
         cut = time.time() - 30 * 86400
         rows = []
-        for r in sorted(self.counted(), key=lambda r: r.get("created") or 0, reverse=True):
+        for r in sorted(self.counted(), key=lambda r: (
+                int(r.get("uploaded_rev", 0)) < int(r.get("rev", 0)), r.get("created") or 0), reverse=True):
             if int(r.get("uploaded_rev", 0)) >= int(r.get("rev", 0)) and (self.close_utc(r) or 0) < cut: continue
             rows.append(signal_row(r, self.to_utc(r, r.get("fill_srv")), self.close_utc(r)))
             if len(rows) >= limit: break

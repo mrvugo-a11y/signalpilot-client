@@ -4,6 +4,7 @@ from . import config as C, licence as L
 from .parser import (parse, parse_command, parse_update, parse_signal, parse_bare_call, is_status, is_ru_info,
                      normalise, SIDE_RE, Signal, Command)
 from .store import Store
+from .priority import TerminalGate, BackgroundReads, PaperWorker
 from .executor import Executor
 from . import share as SH
 from . import tracker as TR
@@ -292,7 +293,8 @@ class Engine:
     def __init__(self, log, ask, status=lambda kind, ok, text: None):
         self.log, self.ask, self.status = log, ask, status
         self.loop = None; self.client = None; self.thread = None
-        self.mt5_lock = threading.Lock()
+        self.mt5_lock = TerminalGate()
+        self._waiting = {}
 
     # -- lifecycle --
     def start(self):
@@ -337,15 +339,15 @@ class Engine:
     def _market(self):
         from .executor import mt5
         if mt5 is None: return None
-        return TR.Market(mt5, lambda sym, st: self.ex.resolve_symbol(sym, st))
+        return TR.Market(BackgroundReads(mt5, self.mt5_lock),
+                         lambda sym, st: self.mt5_lock.read(self.ex.resolve_symbol, sym, st))
 
     def _track_open(self, chat_id, msg_id, sig, st, parent_id=None, posted=None):
         tid = getattr(sig, "trade_id", None)
         if tid and self.tracker.has_trade(chat_id, tid):
             self.log(f"[{self._name(chat_id)}] trade #{tid} is already tracked, ignoring repost"); return
         try:
-            with self.mt5_lock:
-                rec = self.tracker.add(self._market(), chat_id, msg_id, sig, st, self._name(chat_id), posted)
+            rec = self.tracker.add(self._market(), chat_id, msg_id, sig, st, self._name(chat_id), posted)
         except Exception as e:
             self.log(f"[{self._name(chat_id)}] Could not start pip tracking: {e}"); return
         if not rec: return
@@ -360,9 +362,8 @@ class Engine:
     def _track_update(self):
         try:
             if not self.tracker.active(): return
-            with self.mt5_lock:
-                before = {r["key"]: r.get("outcome") for r in self.tracker.active()}
-                self.tracker.update(self._market())
+            before = {r["key"]: r.get("outcome") for r in self.tracker.active()}
+            self.tracker.update(self._market())
             for k, old in before.items():
                 r = self.tracker.data["signals"].get(k)
                 if r and r.get("outcome") in TR.COUNTED and old != r["outcome"]:
@@ -388,6 +389,18 @@ class Engine:
             except Exception as e:
                 self.log(f"Could not list your followed channels for pip tracking: {friendly_error(e)}")
         return out
+
+    async def _dispatch(self, ev, edit=False):
+        if self.stop_event.is_set():
+            return
+        chat = str(ev.chat_id)
+        if chat in self.copy_ids:
+            await (self._on_edit if edit else self._on_new)(ev)
+        elif chat in self.tracked:
+            self.paper.submit(ev, edit)
+
+    async def _dispatch_edit(self, ev):
+        await self._dispatch(ev, True)
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -431,20 +444,34 @@ class Engine:
         from telethon import events
         svc = service(); handlers = []
 
+        self.copy_ids = frozenset(chans)
+        self.paper = PaperWorker(self, TRACK_EVERY)
+        self.loop = svc.loop
+
         async def attach():
             client = await svc.get_client(self.cfg)
             await login(client, self.cfg, self.ask)
-            self.tracked = await self._followed_channels(client, set(chans))
-            ids = [int(k) for k in chans] + [int(k) for k in self.tracked]
-            if ids:
-                handlers.extend(((self._on_new, events.NewMessage(chats=ids)), (self._on_edit, events.MessageEdited(chats=ids))))
-            for h, e in handlers: client.add_event_handler(h, e)
+            def listen(keys):
+                ids = [int(k) for k in keys]
+                if ids:
+                    for h, e in ((self._dispatch, events.NewMessage(chats=ids)),
+                                 (self._dispatch_edit, events.MessageEdited(chats=ids))):
+                        client.add_event_handler(h, e)
+                        handlers.append((h, e))
+            try:
+                listen(chans)
+                self.tracked = await self._followed_channels(client, set(chans))
+                listen(self.tracked)
+            except BaseException:
+                await detach(client)
+                raise
             return client
 
         async def detach(client):
             for h, e in handlers: client.remove_event_handler(h, e)
 
-        self.client = svc.run(attach()); self.loop = svc.loop
+        self.client = svc.run(attach())
+        self.paper.thread.start()
         try:
             if not chans and not self.tracked:
                 raise RuntimeError("No channels are ticked. Click Channels and tick at least one.")
@@ -456,22 +483,21 @@ class Engine:
             if self.tracked:
                 self.log(f"Tracking pips on paper for {len(self.tracked)} followed channel(s) that are not copied. "
                          "No trades are opened for them.")
-            self._last_share = SH.first_due(time.monotonic()); self._last_track = 0.0
-            self._track_update()                       # catch up on trackers from before a restart
+            self._last_share = SH.first_due(time.monotonic())
             while not self.stop_event.wait(5):
                 self._check_break_even()
                 self._expire_waiting()
-                if time.monotonic() - self._last_track >= TRACK_EVERY:
-                    self._last_track = time.monotonic(); self._track_update()
                 if time.monotonic() - self._last_share >= SH.INTERVAL:
                     self._last_share = time.monotonic(); self._share_results()
                 if not self.client.is_connected():      # network dropped: reconnect the same client
                     try: svc.run(svc.get_client(self.cfg), 60)
                     except Exception as e: self.log(f"Telegram reconnect failed, retrying: {friendly_error(e)}")
         finally:
-            self._share_results(wait=True)         # on Stop as well (wait, the app may be closing)
+            self.stop_event.set()
             try: svc.run(detach(self.client), 10)
             except Exception: pass
+            self.paper.close()
+            self._share_results(wait=True)
             svc.save(); self.client = None
 
     # -- handlers --
@@ -545,6 +571,7 @@ class Engine:
         if tid and self.store.has_trade(chat_id, tid):
             self.log(f"[{self._name(chat_id)}] trade #{tid} was already copied, ignoring repost"); return
         with self.mt5_lock:
+            if getattr(self, "stop_event", None) and self.stop_event.is_set(): return
             tickets = self.ex.open_signal(sig, st)
         if tickets:
             self.store.put(chat_id, msg_id, {"symbol": sig.symbol, "side": sig.side, "sl": sig.sl,
@@ -563,7 +590,13 @@ class Engine:
         upd = parse_update(text)
         if not upd or upd.sl is None or not upd.tps: return None   # not complete enough to be a new trade
         try:
-            parent = await ev.message.get_reply_message()
+            if _tracked(self, chat_id) and asyncio.get_running_loop() is not self.loop:
+                if self.stop_event.is_set():
+                    return None
+                future = asyncio.run_coroutine_threadsafe(ev.message.get_reply_message(), self.loop)
+                parent = await asyncio.wait_for(asyncio.wrap_future(future), timeout=5)
+            else:
+                parent = await ev.message.get_reply_message()
         except Exception:
             parent = None
         ptext = (getattr(parent, "raw_text", None) or getattr(parent, "message", None) or "") if parent else ""
@@ -586,7 +619,7 @@ class Engine:
                     self.log("Channel results not shared: no licence key entered.")
                 return
             tr = getattr(self, "tracker", None)
-            with self.mt5_lock:
+            with self.mt5_lock.background():
                 from .executor import mt5
                 if mt5 is None: return
                 off = int((tr.data.get("offset") if tr else 0) or 0)
@@ -594,8 +627,13 @@ class Engine:
                 if ex is not None and hasattr(ex, "link_ok") and not ex.link_ok():     # 1.3.20: lost MT5 link, reconnect first
                     self.log("MetaTrader 5 stopped answering. Reconnecting before reading results.")
                     ex.reconnect()
-                rows, copied = SH.collect_all(cfg, mt5, self.store.data, log=self.log, offset=off)
-            tracked = tr.upload_rows() if tr else []
+            with self.store.lock:
+                snapshot = {k: v.copy() if isinstance(v, dict) else v for k, v in self.store.data.items()}
+            rows, copied = SH.collect_all(cfg, BackgroundReads(mt5, self.mt5_lock), snapshot, log=self.log, offset=off)
+            tracked = []
+            if tr:
+                with tr.lock:
+                    tracked = tr.upload_rows()
             signals = copied + tracked
             if not rows and not signals:
                 self.log("Channel results not shared yet: no closed copied trades found in MT5 history."); return
@@ -657,6 +695,7 @@ class Engine:
         self.log(f"[{self._name(chat_id)}] instruction {cmd.action.replace('_', ' ').lower()} for trades {', '.join(map(str, rec['tickets']))}")
         if not hasattr(self, "_be_warned"): self._be_warned = set()
         with self.mt5_lock:
+            if getattr(self, "stop_event", None) and self.stop_event.is_set(): return
             retry = self.ex.apply(cmd, rec["tickets"], st, self._be_warned) or []
         if retry: self.store.update(chat_id, msg_id, be_retry=retry)   # the 5 second loop tries again
 

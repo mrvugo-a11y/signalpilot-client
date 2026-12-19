@@ -132,7 +132,9 @@ class ResultsWindow(tk.Toplevel):
                     own = Executor(cfg, lambda m: None); own.connect()
                     rows, cur = self.R.fetch(cfg, period)
                 else:
-                    with lock: rows, cur = self.R.fetch(cfg, period)
+                    from copier.executor import mt5
+                    from copier.priority import BackgroundReads
+                    rows, cur = self.R.fetch(cfg, period, mt5=BackgroundReads(mt5, lock))
                 self.app.q.put(("call", lambda: self.show(rows, cur)))
                 if self.R.missing_names(rows):     # look up titles Telegram knows, then show them (still off the UI thread)
                     from copier import engine as E
