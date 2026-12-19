@@ -179,8 +179,45 @@ def _sl_tps(t: str):
     return sl, tps
 
 
+def _anabel_format(t):
+    # Scope these rules to the provider's opinion template, not ordinary signals.
+    return bool(re.search(r"\bMY\s+OPINION\b", t) and
+                re.search(r"@ANABELSIGNALSCONTACT\b|\bPIVOT\s+LEVEL\b|\bRECOMMENDED\s+SL\b", t))
+
+
+def _anabel_signal(t):
+    """Caption prices only. The pivot is a reference for normal market entry rules."""
+    if is_outcome(t) or STATUS_RE.search(t) or re.search(
+            r"\b(?:CANCEL(?:LED|ED)?|CLOSE|RESULTS?|RECAP|UPDATE|INVALIDATED|IGNORE|DONE|NOT|NEVER|AVOID)\b", t):
+        return None
+    if not re.search(r"\bTIME\s*FRAME\s*:\s*\d+\s*[MHDW]\s*\(SIGNAL\)", t):
+        return None
+    sides = SIDE_RE.findall(t)
+    if len(sides) != 1 or sides[0] not in (("BUY", ""), ("SELL", "")):
+        return None
+    side = sides[0][0]
+    symbol = find_symbol(re.split(r"\bMY\s+OPINION\b", t, maxsplit=1)[0])
+    if not symbol or any(a+b != symbol for a, b in PAIR_RE.findall(t)):
+        return None
+    if any(b != ("BULLISH" if side == "BUY" else "BEARISH")
+           for b in re.findall(r"\bBIAS\s*[-:]?\s*(BULLISH|BEARISH)\b", t)):
+        return None
+    pivots = re.findall(r"\b(?:ON|AT)\s+" + NUM + r"\s+PIVOT\s+LEVEL\b", t)
+    targets = re.findall(r"(?m)^[ \t]*TP[ \t]*[-:=][ \t]*" + NUM + r"[. \t\r]*$", t)
+    stops = re.findall(r"(?m)^[ \t]*RECOMMENDED[ \t]+SL[ \t]*[-:=][ \t]*" + NUM + r"[. \t\r]*$", t)
+    if len(pivots) != 1 or len(targets) != 1 or len(stops) != 1:
+        return None
+    if len(re.findall(r"\b(?:SL|TP\d*)\b", t)) != 2:
+        return None
+    entry, tp, sl = map(_f, (pivots[0], targets[0], stops[0]))
+    if not (0 < sl < entry < tp < float("inf") if side == "BUY" else 0 < tp < entry < sl < float("inf")):
+        return None
+    return Signal(side, symbol, entry=entry, sl=sl, tps=[tp])
+
+
 def parse_signal(text: str) -> Optional[Signal]:
     t = normalise(text)
+    if _anabel_format(t): return _anabel_signal(t)
     sm = SIDE_RE.search(t)
     if not sm:
         return None
@@ -224,6 +261,7 @@ def parse(text: str) -> Optional[Union[Signal, Command]]:
     s = parse_signal(text)
     if s:
         return s
+    if _anabel_format(normalise(text)): return None
     return parse_command(text)
 
 
@@ -236,6 +274,7 @@ def parse_bare_call(text: str) -> Optional[Signal]:
     if not text or not text.strip() or is_ru_info(text):
         return None
     t = normalise(text)
+    if _anabel_format(t): return None
     if len(t.split()) > BARE_MAX_WORDS or STATUS_RE.search(t) or is_outcome(t):
         return None
     if parse_signal(text) or parse_command(text):
@@ -263,6 +302,7 @@ def parse_update(text: str) -> Optional[Command]:
     if is_ru_info(text):
         return None   # reposted analysis / results report replying to a post is not a modification
     t = normalise(text)
+    if _anabel_format(t): return None
     sl, tps = _sl_tps(t)
     if is_outcome(t) and (sl is None or SL_RESULT_RE.search(t)):
         return None   # "TP1 +75 pips" is a result, not new take profit values
